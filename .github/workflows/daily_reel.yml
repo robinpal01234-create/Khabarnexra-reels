@@ -25,7 +25,7 @@ jobs:
           git config user.email "bot@khabarnexra.local"
           git add latest_poster.jpg latest_reel.mp4 latest_caption.txt posted.json || true
           git diff --cached --quiet || git commit -m "chore: update latest reel"
-          git push
+          git pull --rebase --autostash && git push
       - env:
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
