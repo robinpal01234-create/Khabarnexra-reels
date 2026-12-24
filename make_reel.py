@@ -1,1 +1,525 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 
+import feedparser
+import requests
+
+RSS_URL = os.getenv("RSS_URL", "https://feeds.bbci.co.uk/news/world/rss.xml")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
+IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip()
+IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
+REEL_PUBLIC_URL = os.getenv("REEL_PUBLIC_URL", "").strip()
+
+BASE_DIR = Path(__file__).resolve().parent
+POSTED_FILE = BASE_DIR / "posted.json"
+OUT_POSTER = BASE_DIR / "latest_poster.jpg"
+OUT_REEL = BASE_DIR / "latest_reel.mp4"
+OUT_CAPTION = BASE_DIR / "latest_caption.txt"
+CUSTOM_AUDIO = BASE_DIR / "news_sound.mp3"
+TEMP_AUDIO = BASE_DIR / "temp_audio.wav"
+TEMP_PHOTO = BASE_DIR / "temp_photo.jpg"
+TEMP_HTML = BASE_DIR / "temp_render.html"
+
+
+def load_posted() -> set[str]:
+    if POSTED_FILE.exists():
+        try:
+            data = json.loads(POSTED_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(str(x) for x in data)
+        except Exception:
+            pass
+    return set()
+
+
+def save_posted(posted: set[str]) -> None:
+    POSTED_FILE.write_text(
+        json.dumps(sorted(posted)[-100:], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def extract_image_url(entry) -> str:
+    thumbs = entry.get("media_thumbnail") or []
+    if thumbs and thumbs[0].get("url"):
+        url = thumbs[0]["url"]
+        return re.sub(r"/standard/\d+/", "/standard/1024/", url)
+
+    media_content = entry.get("media_content") or []
+    for item in media_content:
+        if item.get("url"):
+            return item["url"]
+
+    enclosures = entry.get("enclosures") or []
+    for enc in enclosures:
+        href = enc.get("href") or enc.get("url")
+        if href:
+            return href
+
+    return ""
+
+
+def fetch_latest_news(posted: set[str]):
+    feed = feedparser.parse(RSS_URL)
+    for entry in feed.entries:
+        item_id = entry.get("id") or entry.get("link") or entry.get("title", "")
+        img_url = extract_image_url(entry)
+        if item_id and item_id not in posted and img_url:
+            return {
+                "id": item_id,
+                "title": entry.get("title", "").strip(),
+                "summary": re.sub(r"<[^>]+>", "", entry.get("summary", "")).strip(),
+                "link": entry.get("link", "").strip(),
+                "image_url": img_url,
+            }
+    return None
+
+
+def download_photo(url: str, dest: Path) -> bool:
+    try:
+        r = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 KhabarNexraBot/1.0"},
+            timeout=25,
+        )
+        r.raise_for_status()
+        dest.write_bytes(r.content)
+        return True
+    except Exception as e:
+        print(f"Photo download error: {e}")
+        return False
+
+
+def generate_news_json(news: dict) -> dict:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY missing in GitHub Secrets!")
+
+    prompt = f"""You are the Hindi/Hinglish TV-news editor for Instagram page @khabarnexra ("KhabarNexra | हर खबर, सबसे पहले").
+Given this breaking World News item:
+Title: {news['title']}
+Summary: {news['summary']}
+
+Return ONLY valid JSON (no markdown, no backticks, no extra commentary) with these exact keys:
+{{
+  "badge": "BREAKING NEWS",
+  "headline_top": "Short punchy Hindi hook in Devanagari (3-5 words, max 28 chars, e.g. अमेरिका में भारी तबाही!)",
+  "headline_main": "Clear bold Hindi headline in Devanagari (6-10 words, max 52 chars)",
+  "cards": [
+    {{"icon": "⚠️", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
+    {{"icon": "🌍", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
+    {{"icon": "📊", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
+    {{"icon": "🚨", "title": "2 words Hindi", "sub": "2-3 words Hindi"}}
+  ],
+  "caption": "Punchy Hinglish/Hindi Instagram caption: 1 hook line with 1-2 emojis, 3 short bullet points, 1 Follow @KhabarNexra CTA line, and 6 relevant hashtags. Do NOT use ** markdown asterisks."
+}}"""
+
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6},
+    }
+    resp = requests.post(endpoint, json=payload, timeout=40)
+    resp.raise_for_status()
+    data = resp.json()
+    raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text, flags=re.I).strip()
+    parsed = json.loads(raw_text)
+    parsed["caption"] = parsed.get("caption", "").replace("**", "").strip()
+    return parsed
+
+
+def build_html(content: dict, photo_path: Path) -> str:
+    today_str = datetime.now(timezone.utc).strftime("%d %b %Y")
+    cards_html = ""
+    for c in content.get("cards", [])[:4]:
+        icon = str(c.get("icon", "🔥"))
+        title = str(c.get("title", "")).replace("<", "&lt;")
+        sub = str(c.get("sub", "")).replace("<", "&lt;")
+        cards_html += f"""
+        <div class="card">
+          <div class="card-icon">{icon}</div>
+          <div class="card-title">{title}</div>
+          <div class="card-sub">{sub}</div>
+        </div>"""
+
+    headline_top = str(content.get("headline_top", "")).replace("<", "&lt;")
+    headline_main = str(content.get("headline_main", "")).replace("<", "&lt;")
+    badge = str(content.get("badge", "BREAKING NEWS")).replace("<", "&lt;")
+    photo_uri = photo_path.resolve().as_uri()
+
+    return f"""<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@600;700;800;900&family=Montserrat:wght@800;900&display=swap" rel="stylesheet">
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1080px;
+    height: 1920px;
+    overflow: hidden;
+    font-family: 'Noto Sans Devanagari', 'Montserrat', sans-serif;
+    background: #060913;
+    color: #fff;
+    position: relative;
+  }}
+  .bg-glow {{
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(circle at 20% 15%, rgba(220, 20, 20, 0.35), transparent 45%),
+      radial-gradient(circle at 80% 80%, rgba(16, 78, 178, 0.38), transparent 50%),
+      linear-gradient(180deg, #070b18 0%, #0d162c 55%, #070a14 100%);
+  }}
+  .topbar {{
+    position: relative;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 58px 54px 28px;
+  }}
+  .breaking-pill {{
+    background: linear-gradient(135deg, #e60000 0%, #990000 100%);
+    padding: 14px 34px;
+    border-radius: 12px;
+    font-family: 'Montserrat', sans-serif;
+    font-size: 32px;
+    font-weight: 900;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    box-shadow: 0 10px 28px rgba(230, 0, 0, 0.55);
+    border: 2px solid rgba(255,255,255,0.25);
+  }}
+  .brand-box {{
+    text-align: right;
+  }}
+  .brand-name {{
+    font-family: 'Montserrat', sans-serif;
+    font-size: 40px;
+    font-weight: 900;
+    color: #ffffff;
+    letter-spacing: -0.5px;
+  }}
+  .brand-name span {{ color: #ffd400; }}
+  .brand-tag {{
+    font-size: 22px;
+    color: #cbd5e1;
+    font-weight: 700;
+    margin-top: 2px;
+  }}
+  .photo-wrap {{
+    position: relative;
+    z-index: 5;
+    margin: 18px 54px 0;
+    height: 760px;
+    border-radius: 28px;
+    overflow: hidden;
+    border: 4px solid rgba(255, 212, 0, 0.65);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.7);
+  }}
+  .photo-wrap img {{
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center;
+  }}
+  .photo-shade {{
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(0,0,0,0.05) 40%, rgba(5,8,18,0.88) 100%);
+  }}
+  .date-chip {{
+    position: absolute;
+    top: 24px;
+    right: 24px;
+    background: rgba(0,0,0,0.72);
+    border: 1.5px solid rgba(255,255,255,0.3);
+    padding: 10px 22px;
+    border-radius: 999px;
+    font-family: 'Montserrat', sans-serif;
+    font-size: 22px;
+    font-weight: 800;
+    color: #ffd400;
+  }}
+  .world-chip {{
+    position: absolute;
+    bottom: 24px;
+    left: 28px;
+    background: #ffd400;
+    color: #111827;
+    padding: 8px 24px;
+    border-radius: 8px;
+    font-family: 'Montserrat', sans-serif;
+    font-size: 24px;
+    font-weight: 900;
+    letter-spacing: 1.5px;
+  }}
+  .headline-section {{
+    position: relative;
+    z-index: 5;
+    margin: 38px 54px 0;
+    text-align: center;
+  }}
+  .hl-top {{
+    display: inline-block;
+    background: #d90429;
+    color: #ffffff;
+    font-size: 56px;
+    font-weight: 900;
+    line-height: 1.2;
+    padding: 14px 36px;
+    border-radius: 14px;
+    box-shadow: 0 12px 30px rgba(217, 4, 41, 0.5);
+    margin-bottom: 20px;
+  }}
+  .hl-main {{
+    background: #ffd400;
+    color: #0b0f19;
+    font-size: 46px;
+    font-weight: 900;
+    line-height: 1.28;
+    padding: 20px 30px;
+    border-radius: 16px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }}
+  .cards-grid {{
+    position: relative;
+    z-index: 5;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 18px;
+    margin: 42px 54px 0;
+  }}
+  .card {{
+    background: linear-gradient(180deg, rgba(22, 48, 99, 0.92), rgba(10, 22, 50, 0.95));
+    border: 2.5px solid #ffd400;
+    border-radius: 20px;
+    padding: 24px 14px;
+    text-align: center;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.45);
+  }}
+  .card-icon {{
+    font-size: 44px;
+    margin-bottom: 10px;
+  }}
+  .card-title {{
+    font-size: 26px;
+    font-weight: 900;
+    color: #ffd400;
+    line-height: 1.22;
+    margin-bottom: 6px;
+  }}
+  .card-sub {{
+    font-size: 21px;
+    font-weight: 700;
+    color: #f1f5f9;
+    line-height: 1.25;
+  }}
+  .cta-bar {{
+    position: absolute;
+    bottom: 64px;
+    left: 54px;
+    right: 54px;
+    z-index: 5;
+    background: linear-gradient(90deg, #b80000 0%, #e60000 50%, #b80000 100%);
+    border: 3px solid #ffd400;
+    border-radius: 18px;
+    padding: 24px 32px;
+    text-align: center;
+    font-size: 38px;
+    font-weight: 900;
+    letter-spacing: 0.4px;
+    box-shadow: 0 16px 36px rgba(230, 0, 0, 0.55);
+  }}
+  .cta-bar span {{
+    color: #ffd400;
+  }}
+</style>
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <div class="topbar">
+    <div class="breaking-pill">● {badge}</div>
+    <div class="brand-box">
+      <div class="brand-name">Khabar<span>Nexra</span></div>
+      <div class="brand-tag">हर खबर, सबसे पहले</div>
+    </div>
+  </div>
+  <div class="photo-wrap">
+    <img src="{photo_uri}" alt="news">
+    <div class="photo-shade"></div>
+    <div class="date-chip">{today_str}</div>
+    <div class="world-chip">WORLD NEWS</div>
+  </div>
+  <div class="headline-section">
+    <div class="hl-top">{headline_top}</div>
+    <div class="hl-main">{headline_main}</div>
+  </div>
+  <div class="cards-grid">
+    {cards_html}
+  </div>
+  <div class="cta-bar">
+    📢 पूरी खबर जानने के लिए Follow करें <span>@KhabarNexra</span>
+  </div>
+</body>
+</html>"""
+
+
+def render_poster(html_content: str, out_jpg: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    TEMP_HTML.write_text(html_content, encoding="utf-8")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1080, "height": 1920})
+        page.goto(TEMP_HTML.resolve().as_uri(), wait_until="networkidle", timeout=60000)
+        page.wait_for_timeout(1200)
+        page.screenshot(path=str(out_jpg), type="jpeg", quality=92)
+        browser.close()
+
+
+def ensure_breaking_audio() -> Path:
+    if CUSTOM_AUDIO.exists():
+        return CUSTOM_AUDIO
+
+    # Synthesize a crisp 5-second breaking-news synth pulse using FFmpeg
+    expr = (
+        "0.22*sin(2*PI*110*t)*(0.5+0.5*sin(2*PI*4*t))"
+        "+0.12*sin(2*PI*220*t)*(gt(mod(t,0.5),0.0)*lt(mod(t,0.5),0.12))"
+        "+0.10*sin(2*PI*660*t)*exp(-4*mod(t,1.0))"
+        "+0.18*sin(2*PI*880*t)*exp(-7*t)"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"aevalsrc={expr}:s=44100:d=5",
+        "-af",
+        "afade=t=in:st=0:d=0.05,afade=t=out:st=4.4:d=0.6",
+        str(TEMP_AUDIO),
+    ]
+    subprocess.run(cmd, check=True)
+    return TEMP_AUDIO
+
+
+def build_reel_video(poster_jpg: Path, audio_path: Path, out_mp4: Path) -> None:
+    # Smooth subtle slow zoom-in (5 seconds, 30 fps, 1080x1920, H.264 + AAC)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loop",
+        "1",
+        "-i",
+        str(poster_jpg),
+        "-i",
+        str(audio_path),
+        "-vf",
+        "scale=1160:2062,zoompan=z='min(zoom+0.0007,1.07)':d=150:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-shortest",
+        "-t",
+        "5",
+        "-movflags",
+        "+faststart",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def publish_reel_to_instagram(video_url: str, caption: str) -> None:
+    if not (IG_ACCESS_TOKEN and IG_USER_ID and video_url):
+        print("Skipping IG publish (IG_ACCESS_TOKEN / IG_USER_ID / REEL_PUBLIC_URL not set yet).")
+        return
+
+    print(f"Waiting 25s for public video URL to refresh: {video_url}")
+    time.sleep(25)
+
+    create_url = f"https://graph.facebook.com/v21.0/{IG_USER_ID}/media"
+    create_resp = requests.post(
+        create_url,
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "access_token": IG_ACCESS_TOKEN,
+        },
+        timeout=45,
+    )
+    print("Create Reel response:", create_resp.text)
+    create_resp.raise_for_status()
+    creation_id = create_resp.json()["id"]
+
+    # Poll container status until FINISHED
+    status_url = f"https://graph.facebook.com/v21.0/{creation_id}"
+    for attempt in range(18):
+        time.sleep(10)
+        st = requests.get(
+            status_url,
+            params={"fields": "status_code,status", "access_token": IG_ACCESS_TOKEN},
+            timeout=30,
+        ).json()
+        print(f"Status check {attempt + 1}:", st)
+        if st.get("status_code") == "FINISHED":
+            break
+        if st.get("status_code") == "ERROR":
+            raise RuntimeError(f"Instagram processing failed: {st}")
+
+    pub_url = f"https://graph.facebook.com/v21.0/{IG_USER_ID}/media_publish"
+    pub_resp = requests.post(
+        pub_url,
+        data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN},
+        timeout=45,
+    )
+    print("Publish Reel response:", pub_resp.text)
+    pub_resp.raise_for_status()
+    print("✅ Reel published successfully to @khabarnexra!")
+
+
+def main():
+    posted = load_posted()
+    news = fetch_latest_news(posted)
+    if not news:
+        print("No new RSS news item with image found.")
+        return
+
+    print("Picked news:", news["title"])
+    if not download_photo(news["image_url"], TEMP_PHOTO):
+        sys.exit(1)
+
+    content = generate_news_json(news)
+    html = build_html(content, TEMP_PHOTO)
+    render_poster(html, OUT_POSTER)
+    audio_path = ensure_breaking_audio()
+    build_reel_video(OUT_POSTER, audio_path, OUT_REEL)
+    OUT_CAPTION.write_text(content["caption"], encoding="utf-8")
+
+    posted.add(news["id"])
+    save_posted(posted)
+    print("✅ Built latest_poster.jpg, latest_reel.mp4 (5s with audio), and latest_caption.txt!")
+
+    if "--publish" in sys.argv:
+        publish_reel_to_instagram(REEL_PUBLIC_URL, content["caption"])
+
+
+if __name__ == "__main__":
+    main()
