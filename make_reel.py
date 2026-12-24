@@ -420,7 +420,7 @@ def build_reel_video(poster_jpg: Path, audio_path: Path, out_mp4: Path) -> None:
         "-i",
         str(audio_path),
         "-vf",
-        "scale=1160:2062,zoompan=z='min(zoom+0.0007,1.07)':d=150:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,format=yuv420p",
+        "scale=1080:1920,fps=30,format=yuv420p",
         "-c:v",
         "libx264",
         "-preset",
