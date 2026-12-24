@@ -1,9 +1,12 @@
 import json
+import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -199,9 +202,7 @@ def build_html(content: dict, photo_path: Path) -> str:
     box-shadow: 0 10px 28px rgba(230, 0, 0, 0.55);
     border: 2px solid rgba(255,255,255,0.25);
   }}
-  .brand-box {{
-    text-align: right;
-  }}
+  .brand-box {{ text-align: right; }}
   .brand-name {{
     font-family: 'Montserrat', sans-serif;
     font-size: 40px;
@@ -307,10 +308,7 @@ def build_html(content: dict, photo_path: Path) -> str:
     text-align: center;
     box-shadow: 0 10px 26px rgba(0,0,0,0.45);
   }}
-  .card-icon {{
-    font-size: 44px;
-    margin-bottom: 10px;
-  }}
+  .card-icon {{ font-size: 44px; margin-bottom: 10px; }}
   .card-title {{
     font-size: 26px;
     font-weight: 900;
@@ -340,9 +338,7 @@ def build_html(content: dict, photo_path: Path) -> str:
     letter-spacing: 0.4px;
     box-shadow: 0 16px 36px rgba(230, 0, 0, 0.55);
   }}
-  .cta-bar span {{
-    color: #ffd400;
-  }}
+  .cta-bar span {{ color: #ffd400; }}
 </style>
 </head>
 <body>
@@ -391,30 +387,29 @@ def ensure_breaking_audio() -> Path:
     if CUSTOM_AUDIO.exists():
         return CUSTOM_AUDIO
 
-    # Synthesize a crisp 5-second breaking-news synth pulse using FFmpeg
-    expr = (
-        "0.22*sin(2*PI*110*t)*(0.5+0.5*sin(2*PI*4*t))"
-        "+0.12*sin(2*PI*220*t)*(gt(mod(t,0.5),0.0)*lt(mod(t,0.5),0.12))"
-        "+0.10*sin(2*PI*660*t)*exp(-4*mod(t,1.0))"
-        "+0.18*sin(2*PI*880*t)*exp(-7*t)"
-    )
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        f"aevalsrc={expr}:s=44100:d=5",
-        "-af",
-        "afade=t=in:st=0:d=0.05,afade=t=out:st=4.4:d=0.6",
-        str(TEMP_AUDIO),
-    ]
-    subprocess.run(cmd, check=True)
+    sr, dur = 44100, 5.0
+    frames = bytearray()
+    for i in range(int(sr * dur)):
+        t = i / sr
+        boom = 0.35 * math.sin(2 * math.pi * (95 - 35 * min(t, 0.8)) * t) * math.exp(-3.5 * t)
+        bass = 0.22 * math.sin(2 * math.pi * 110 * t) * (0.55 + 0.45 * math.sin(2 * math.pi * 4 * t))
+        tick = 0.14 * math.sin(2 * math.pi * 880 * t) * math.exp(-22 * (t % 0.5))
+        sting = 0.16 * math.sin(2 * math.pi * 659.25 * t) * math.exp(-6 * (t % 1.0))
+        fade_in = min(t / 0.04, 1.0)
+        fade_out = min((dur - t) / 0.55, 1.0)
+        val = (boom + bass + tick + sting) * fade_in * fade_out
+        sample = max(-32767, min(32767, int(val * 32767)))
+        frames.extend(struct.pack("<h", sample))
+
+    with wave.open(str(TEMP_AUDIO), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(frames)
     return TEMP_AUDIO
 
 
 def build_reel_video(poster_jpg: Path, audio_path: Path, out_mp4: Path) -> None:
-    # Smooth subtle slow zoom-in (5 seconds, 30 fps, 1080x1920, H.264 + AAC)
     cmd = [
         "ffmpeg",
         "-y",
@@ -469,7 +464,6 @@ def publish_reel_to_instagram(video_url: str, caption: str) -> None:
     create_resp.raise_for_status()
     creation_id = create_resp.json()["id"]
 
-    # Poll container status until FINISHED
     status_url = f"https://graph.facebook.com/v21.0/{creation_id}"
     for attempt in range(18):
         time.sleep(10)
