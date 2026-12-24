@@ -1,1 +1,59 @@
+name: Daily KhabarNexra Reel
 
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-post:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system packages (FFmpeg + Hindi Fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core
+
+      - name: Install Python packages + Playwright Chromium
+        run: |
+          pip install requests feedparser playwright
+          playwright install chromium
+
+      - name: Generate 5-sec KhabarNexra Reel + Poster
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-3.5-flash-lite
+          RSS_URL: https://feeds.bbci.co.uk/news/world/rss.xml
+        run: python make_reel.py
+
+      - name: Save generated Reel to repo (for GitHub Pages URL)
+        run: |
+          git config user.name "KhabarNexra Bot"
+          git config user.email "bot@khabarnexra.local"
+          git add latest_poster.jpg latest_reel.mp4 latest_caption.txt posted.json || true
+          git diff --cached --quiet || git commit -m "chore: update latest KhabarNexra reel"
+          git push
+
+      - name: Publish Reel to Instagram (@khabarnexra)
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          REEL_PUBLIC_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/latest_reel.mp4
+        run: |
+          if [ -n "$IG_ACCESS_TOKEN" ] && [ -n "$IG_USER_ID" ]; then
+            python -c "import make_reel, os, pathlib; make_reel.publish_reel_to_instagram(os.environ['REEL_PUBLIC_URL'], pathlib.Path('latest_caption.txt').read_text(encoding='utf-8'))"
+          else
+            echo "Skipping Instagram publish (IG_ACCESS_TOKEN / IG_USER_ID not added yet). Preview latest_reel.mp4 in your repo!"
+          fi
