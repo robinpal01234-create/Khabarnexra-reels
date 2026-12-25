@@ -19,7 +19,7 @@ jobs:
       - env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: gemini-3.5-flash-lite
-          RSS_URL: https://feeds.bbci.co.uk/news/world/rss.xml
+          RSS_URL: https://feeds.bbci.co.uk/news/world/asia/india/rss.xml
         run: python -c "import make_reel; make_reel.main()"
       - run: |
           git config user.name "KhabarNexra Bot"
