@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import feedparser
@@ -20,6 +20,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip()
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 REEL_PUBLIC_URL = os.getenv("REEL_PUBLIC_URL", "").strip()
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 BASE_DIR = Path(__file__).resolve().parent
 POSTED_FILE = BASE_DIR / "posted.json"
@@ -113,8 +115,8 @@ Summary: {news['summary']}
 Return ONLY valid JSON (no markdown, no backticks, no extra commentary) with these exact keys:
 {{
   "badge": "BREAKING NEWS",
-  "headline_top": "Short punchy Hindi hook in Devanagari (3-5 words, max 28 chars, e.g. अमेरिका में भारी तबाही!)",
-  "headline_main": "Clear bold Hindi headline in Devanagari (6-10 words, max 52 chars)",
+  "headline_top": "Short punchy Hindi hook in Devanagari (3-5 words, max 26 chars, e.g. अमेरिका में भारी तबाही!)",
+  "headline_main": "Clear bold Hindi headline in Devanagari (6-10 words, max 50 chars)",
   "cards": [
     {{"icon": "⚠️", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
     {{"icon": "🌍", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
@@ -129,18 +131,31 @@ Return ONLY valid JSON (no markdown, no backticks, no extra commentary) with the
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6},
     }
-    resp = requests.post(endpoint, json=payload, timeout=40)
-    resp.raise_for_status()
-    data = resp.json()
-    raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text, flags=re.I).strip()
-    parsed = json.loads(raw_text)
-    parsed["caption"] = parsed.get("caption", "").replace("**", "").strip()
-    return parsed
+
+    last_err = None
+    for attempt in range(1, 5):
+        try:
+            resp = requests.post(endpoint, json=payload, timeout=45)
+            if resp.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            resp.raise_for_status()
+            data = resp.json()
+            raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text, flags=re.I).strip()
+            parsed = json.loads(raw_text)
+            parsed["caption"] = parsed.get("caption", "").replace("**", "").strip()
+            return parsed
+        except Exception as e:
+            last_err = e
+            print(f"Gemini attempt {attempt}/4 failed: {e}")
+            if attempt < 4:
+                time.sleep(15 * attempt)
+
+    raise RuntimeError(f"Gemini failed after 4 retries: {last_err}")
 
 
 def build_html(content: dict, photo_path: Path) -> str:
-    today_str = datetime.now(timezone.utc).strftime("%d %b %Y")
+    today_str = datetime.now(IST).strftime("%d %b %Y")
     cards_html = ""
     for c in content.get("cards", [])[:4]:
         icon = str(c.get("icon", "🔥"))
@@ -182,50 +197,57 @@ def build_html(content: dict, photo_path: Path) -> str:
       radial-gradient(circle at 80% 80%, rgba(16, 78, 178, 0.38), transparent 50%),
       linear-gradient(180deg, #070b18 0%, #0d162c 55%, #070a14 100%);
   }}
-  .topbar {{
+  .safe-frame {{
     position: relative;
     z-index: 5;
+    width: 1080px;
+    height: 1920px;
+    padding: 165px 88px 280px 64px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .topbar {{
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 58px 54px 28px;
+    gap: 16px;
   }}
   .breaking-pill {{
     background: linear-gradient(135deg, #e60000 0%, #990000 100%);
-    padding: 14px 34px;
+    padding: 12px 26px;
     border-radius: 12px;
     font-family: 'Montserrat', sans-serif;
-    font-size: 32px;
+    font-size: 27px;
     font-weight: 900;
-    letter-spacing: 2px;
+    letter-spacing: 1.5px;
     text-transform: uppercase;
-    box-shadow: 0 10px 28px rgba(230, 0, 0, 0.55);
-    border: 2px solid rgba(255,255,255,0.25);
+    box-shadow: 0 10px 26px rgba(230, 0, 0, 0.55);
+    border: 2px solid rgba(255,255,255,0.28);
+    white-space: nowrap;
   }}
   .brand-box {{ text-align: right; }}
   .brand-name {{
     font-family: 'Montserrat', sans-serif;
-    font-size: 40px;
+    font-size: 36px;
     font-weight: 900;
     color: #ffffff;
     letter-spacing: -0.5px;
   }}
   .brand-name span {{ color: #ffd400; }}
   .brand-tag {{
-    font-size: 22px;
+    font-size: 19px;
     color: #cbd5e1;
     font-weight: 700;
     margin-top: 2px;
   }}
   .photo-wrap {{
     position: relative;
-    z-index: 5;
-    margin: 18px 54px 0;
-    height: 760px;
-    border-radius: 28px;
+    height: 610px;
+    border-radius: 26px;
     overflow: hidden;
-    border: 4px solid rgba(255, 212, 0, 0.65);
-    box-shadow: 0 24px 60px rgba(0,0,0,0.7);
+    border: 4px solid rgba(255, 212, 0, 0.7);
+    box-shadow: 0 22px 54px rgba(0,0,0,0.7);
   }}
   .photo-wrap img {{
     width: 100%;
@@ -236,135 +258,124 @@ def build_html(content: dict, photo_path: Path) -> str:
   .photo-shade {{
     position: absolute;
     inset: 0;
-    background: linear-gradient(180deg, rgba(0,0,0,0.05) 40%, rgba(5,8,18,0.88) 100%);
+    background: linear-gradient(180deg, rgba(0,0,0,0.05) 45%, rgba(5,8,18,0.88) 100%);
   }}
   .date-chip {{
     position: absolute;
-    top: 24px;
-    right: 24px;
-    background: rgba(0,0,0,0.72);
-    border: 1.5px solid rgba(255,255,255,0.3);
-    padding: 10px 22px;
+    top: 20px;
+    right: 20px;
+    background: rgba(0,0,0,0.75);
+    border: 1.5px solid rgba(255,255,255,0.35);
+    padding: 8px 20px;
     border-radius: 999px;
     font-family: 'Montserrat', sans-serif;
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 800;
     color: #ffd400;
   }}
   .world-chip {{
     position: absolute;
-    bottom: 24px;
-    left: 28px;
+    bottom: 20px;
+    left: 24px;
     background: #ffd400;
     color: #111827;
-    padding: 8px 24px;
+    padding: 7px 22px;
     border-radius: 8px;
     font-family: 'Montserrat', sans-serif;
-    font-size: 24px;
+    font-size: 22px;
     font-weight: 900;
-    letter-spacing: 1.5px;
+    letter-spacing: 1.2px;
   }}
-  .headline-section {{
-    position: relative;
-    z-index: 5;
-    margin: 38px 54px 0;
-    text-align: center;
-  }}
+  .headline-section {{ text-align: center; }}
   .hl-top {{
     display: inline-block;
     background: #d90429;
     color: #ffffff;
-    font-size: 56px;
+    font-size: 46px;
     font-weight: 900;
     line-height: 1.2;
-    padding: 14px 36px;
+    padding: 12px 30px;
     border-radius: 14px;
-    box-shadow: 0 12px 30px rgba(217, 4, 41, 0.5);
-    margin-bottom: 20px;
+    box-shadow: 0 10px 26px rgba(217, 4, 41, 0.5);
+    margin-bottom: 16px;
   }}
   .hl-main {{
     background: #ffd400;
     color: #0b0f19;
-    font-size: 46px;
+    font-size: 40px;
     font-weight: 900;
     line-height: 1.28;
-    padding: 20px 30px;
+    padding: 16px 24px;
     border-radius: 16px;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
   }}
   .cards-grid {{
-    position: relative;
-    z-index: 5;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    gap: 18px;
-    margin: 42px 54px 0;
+    gap: 14px;
   }}
   .card {{
-    background: linear-gradient(180deg, rgba(22, 48, 99, 0.92), rgba(10, 22, 50, 0.95));
+    background: linear-gradient(180deg, rgba(22, 48, 99, 0.94), rgba(10, 22, 50, 0.96));
     border: 2.5px solid #ffd400;
-    border-radius: 20px;
-    padding: 24px 14px;
+    border-radius: 18px;
+    padding: 18px 10px;
     text-align: center;
-    box-shadow: 0 10px 26px rgba(0,0,0,0.45);
+    box-shadow: 0 10px 22px rgba(0,0,0,0.45);
   }}
-  .card-icon {{ font-size: 44px; margin-bottom: 10px; }}
+  .card-icon {{ font-size: 38px; margin-bottom: 8px; }}
   .card-title {{
-    font-size: 26px;
+    font-size: 23px;
     font-weight: 900;
     color: #ffd400;
-    line-height: 1.22;
-    margin-bottom: 6px;
+    line-height: 1.2;
+    margin-bottom: 5px;
   }}
   .card-sub {{
-    font-size: 21px;
+    font-size: 18px;
     font-weight: 700;
     color: #f1f5f9;
-    line-height: 1.25;
+    line-height: 1.22;
   }}
   .cta-bar {{
-    position: absolute;
-    bottom: 64px;
-    left: 54px;
-    right: 54px;
-    z-index: 5;
     background: linear-gradient(90deg, #b80000 0%, #e60000 50%, #b80000 100%);
     border: 3px solid #ffd400;
-    border-radius: 18px;
-    padding: 24px 32px;
+    border-radius: 16px;
+    padding: 18px 24px;
     text-align: center;
-    font-size: 38px;
+    font-size: 31px;
     font-weight: 900;
-    letter-spacing: 0.4px;
-    box-shadow: 0 16px 36px rgba(230, 0, 0, 0.55);
+    letter-spacing: 0.3px;
+    box-shadow: 0 14px 32px rgba(230, 0, 0, 0.55);
   }}
   .cta-bar span {{ color: #ffd400; }}
 </style>
 </head>
 <body>
   <div class="bg-glow"></div>
-  <div class="topbar">
-    <div class="breaking-pill">● {badge}</div>
-    <div class="brand-box">
-      <div class="brand-name">Khabar<span>Nexra</span></div>
-      <div class="brand-tag">हर खबर, सबसे पहले</div>
+  <div class="safe-frame">
+    <div class="topbar">
+      <div class="breaking-pill">● {badge}</div>
+      <div class="brand-box">
+        <div class="brand-name">Khabar<span>Nexra</span></div>
+        <div class="brand-tag">हर खबर, सबसे पहले</div>
+      </div>
     </div>
-  </div>
-  <div class="photo-wrap">
-    <img src="{photo_uri}" alt="news">
-    <div class="photo-shade"></div>
-    <div class="date-chip">{today_str}</div>
-    <div class="world-chip">WORLD NEWS</div>
-  </div>
-  <div class="headline-section">
-    <div class="hl-top">{headline_top}</div>
-    <div class="hl-main">{headline_main}</div>
-  </div>
-  <div class="cards-grid">
-    {cards_html}
-  </div>
-  <div class="cta-bar">
-    📢 पूरी खबर जानने के लिए Follow करें <span>@KhabarNexra</span>
+    <div class="photo-wrap">
+      <img src="{photo_uri}" alt="news">
+      <div class="photo-shade"></div>
+      <div class="date-chip">{today_str}</div>
+      <div class="world-chip">WORLD NEWS</div>
+    </div>
+    <div class="headline-section">
+      <div class="hl-top">{headline_top}</div>
+      <div class="hl-main">{headline_main}</div>
+    </div>
+    <div class="cards-grid">
+      {cards_html}
+    </div>
+    <div class="cta-bar">
+      📢 पूरी खबर जानने के लिए Follow करें <span>@KhabarNexra</span>
+    </div>
   </div>
 </body>
 </html>"""
@@ -509,7 +520,7 @@ def main():
 
     posted.add(news["id"])
     save_posted(posted)
-    print("✅ Built latest_poster.jpg, latest_reel.mp4 (5s with audio), and latest_caption.txt!")
+    print("✅ Built latest_poster.jpg, latest_reel.mp4 (5s stable with audio), and latest_caption.txt!")
 
     if "--publish" in sys.argv:
         publish_reel_to_instagram(REEL_PUBLIC_URL, content["caption"])
