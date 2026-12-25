@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import requests
 RSS_URL = os.getenv("RSS_URL", "https://feeds.bbci.co.uk/news/world/rss.xml")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+TTS_VOICE = os.getenv("TTS_VOICE", "hi-IN-MadhurNeural").strip()
 
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip()
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
@@ -30,8 +32,11 @@ OUT_REEL = BASE_DIR / "latest_reel.mp4"
 OUT_CAPTION = BASE_DIR / "latest_caption.txt"
 CUSTOM_AUDIO = BASE_DIR / "news_sound.mp3"
 TEMP_AUDIO = BASE_DIR / "temp_audio.wav"
+TEMP_VOICE = BASE_DIR / "temp_voice.mp3"
 TEMP_PHOTO = BASE_DIR / "temp_photo.jpg"
 TEMP_HTML = BASE_DIR / "temp_render.html"
+TEMP_TICKER_HTML = BASE_DIR / "temp_ticker.html"
+TEMP_TICKER_PNG = BASE_DIR / "temp_ticker.png"
 
 
 def load_posted() -> set[str]:
@@ -115,8 +120,10 @@ Summary: {news['summary']}
 Return ONLY valid JSON (no markdown, no backticks, no extra commentary) with these exact keys:
 {{
   "badge": "BREAKING NEWS",
-  "headline_top": "Short punchy Hindi hook in Devanagari (3-5 words, max 26 chars, e.g. अमेरिका में भारी तबाही!)",
+  "headline_top": "Short punchy Hindi hook in Devanagari (3-5 words, max 26 chars)",
   "headline_main": "Clear bold Hindi headline in Devanagari (6-10 words, max 50 chars)",
+  "ticker_text": "One punchy Hindi breaking news scrolling ticker line in Devanagari (10-16 words)",
+  "voiceover": "Natural energetic Hindi TV news anchor script in Devanagari to read aloud in 6-8 seconds (16-24 words, start with ब्रेकिंग न्यूज़)",
   "cards": [
     {{"icon": "⚠️", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
     {{"icon": "🌍", "title": "2 words Hindi", "sub": "2-3 words Hindi"}},
@@ -202,7 +209,7 @@ def build_html(content: dict, photo_path: Path) -> str:
     z-index: 5;
     width: 1080px;
     height: 1920px;
-    padding: 165px 88px 280px 64px;
+    padding: 165px 88px 340px 64px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -243,7 +250,7 @@ def build_html(content: dict, photo_path: Path) -> str:
   }}
   .photo-wrap {{
     position: relative;
-    height: 610px;
+    height: 580px;
     border-radius: 26px;
     overflow: hidden;
     border: 4px solid rgba(255, 212, 0, 0.7);
@@ -297,15 +304,15 @@ def build_html(content: dict, photo_path: Path) -> str:
     padding: 12px 30px;
     border-radius: 14px;
     box-shadow: 0 10px 26px rgba(217, 4, 41, 0.5);
-    margin-bottom: 16px;
+    margin-bottom: 14px;
   }}
   .hl-main {{
     background: #ffd400;
     color: #0b0f19;
-    font-size: 40px;
+    font-size: 39px;
     font-weight: 900;
     line-height: 1.28;
-    padding: 16px 24px;
+    padding: 15px 24px;
     border-radius: 16px;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
   }}
@@ -318,17 +325,17 @@ def build_html(content: dict, photo_path: Path) -> str:
     background: linear-gradient(180deg, rgba(22, 48, 99, 0.94), rgba(10, 22, 50, 0.96));
     border: 2.5px solid #ffd400;
     border-radius: 18px;
-    padding: 18px 10px;
+    padding: 16px 10px;
     text-align: center;
     box-shadow: 0 10px 22px rgba(0,0,0,0.45);
   }}
-  .card-icon {{ font-size: 38px; margin-bottom: 8px; }}
+  .card-icon {{ font-size: 36px; margin-bottom: 7px; }}
   .card-title {{
-    font-size: 23px;
+    font-size: 22px;
     font-weight: 900;
     color: #ffd400;
     line-height: 1.2;
-    margin-bottom: 5px;
+    margin-bottom: 4px;
   }}
   .card-sub {{
     font-size: 18px;
@@ -340,9 +347,9 @@ def build_html(content: dict, photo_path: Path) -> str:
     background: linear-gradient(90deg, #b80000 0%, #e60000 50%, #b80000 100%);
     border: 3px solid #ffd400;
     border-radius: 16px;
-    padding: 18px 24px;
+    padding: 16px 22px;
     text-align: center;
-    font-size: 31px;
+    font-size: 30px;
     font-weight: 900;
     letter-spacing: 0.3px;
     box-shadow: 0 14px 32px rgba(230, 0, 0, 0.55);
@@ -381,24 +388,69 @@ def build_html(content: dict, photo_path: Path) -> str:
 </html>"""
 
 
-def render_poster(html_content: str, out_jpg: Path) -> None:
+def render_poster_and_ticker(html_content: str, ticker_text: str, out_jpg: Path, out_ticker: Path) -> None:
     from playwright.sync_api import sync_playwright
 
+    safe_ticker = ticker_text.replace("<", "&lt;").strip()
+    ticker_line = f"🔴 ताज़ा खबर: {safe_ticker}   •   🌐 WORLD NEWS @KhabarNexra   •   🔴 {safe_ticker}"
+    ticker_html = f"""<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@800&display=swap" rel="stylesheet">
+<style>
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  html, body {{
+    background: transparent;
+    display: inline-block;
+    height: 70px;
+    overflow: hidden;
+  }}
+  .strip {{
+    display: inline-flex;
+    align-items: center;
+    height: 70px;
+    white-space: nowrap;
+    font-family: 'Noto Sans Devanagari', sans-serif;
+    font-size: 32px;
+    font-weight: 800;
+    color: #fff2a6;
+    padding: 0 36px;
+  }}
+</style>
+</head>
+<body><div class="strip">{ticker_line}</div></body>
+</html>"""
+
     TEMP_HTML.write_text(html_content, encoding="utf-8")
+    TEMP_TICKER_HTML.write_text(ticker_html, encoding="utf-8")
+
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1080, "height": 1920})
         page.goto(TEMP_HTML.resolve().as_uri(), wait_until="networkidle", timeout=60000)
         page.wait_for_timeout(1200)
         page.screenshot(path=str(out_jpg), type="jpeg", quality=92)
+
+        tpage = browser.new_page(viewport={"width": 3600, "height": 70})
+        tpage.goto(TEMP_TICKER_HTML.resolve().as_uri(), wait_until="networkidle", timeout=30000)
+        tpage.wait_for_timeout(600)
+        box = tpage.locator(".strip").bounding_box()
+        w = max(1200, min(3580, int((box["width"] if box else 2200) + 10)))
+        tpage.screenshot(
+            path=str(out_ticker),
+            type="png",
+            omit_background=True,
+            clip={"x": 0, "y": 0, "width": w, "height": 70},
+        )
         browser.close()
 
 
-def ensure_breaking_audio() -> Path:
+def ensure_bgm_audio() -> Path:
     if CUSTOM_AUDIO.exists():
         return CUSTOM_AUDIO
 
-    sr, dur = 44100, 5.0
+    sr, dur = 44100, 12.0
     frames = bytearray()
     for i in range(int(sr * dur)):
         t = i / sr
@@ -406,9 +458,7 @@ def ensure_breaking_audio() -> Path:
         bass = 0.22 * math.sin(2 * math.pi * 110 * t) * (0.55 + 0.45 * math.sin(2 * math.pi * 4 * t))
         tick = 0.14 * math.sin(2 * math.pi * 880 * t) * math.exp(-22 * (t % 0.5))
         sting = 0.16 * math.sin(2 * math.pi * 659.25 * t) * math.exp(-6 * (t % 1.0))
-        fade_in = min(t / 0.04, 1.0)
-        fade_out = min((dur - t) / 0.55, 1.0)
-        val = (boom + bass + tick + sting) * fade_in * fade_out
+        val = (boom + bass + tick + sting) * min(t / 0.04, 1.0)
         sample = max(-32767, min(32767, int(val * 32767)))
         frames.extend(struct.pack("<h", sample))
 
@@ -420,35 +470,162 @@ def ensure_breaking_audio() -> Path:
     return TEMP_AUDIO
 
 
-def build_reel_video(poster_jpg: Path, audio_path: Path, out_mp4: Path) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-loop",
-        "1",
-        "-i",
-        str(poster_jpg),
-        "-i",
-        str(audio_path),
-        "-vf",
-        "scale=1080:1920,fps=30,format=yuv420p",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-shortest",
-        "-t",
-        "5",
-        "-movflags",
-        "+faststart",
-        str(out_mp4),
-    ]
+def get_audio_duration(path: Path) -> float:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            text=True,
+        ).strip()
+        return max(5.0, min(14.0, float(out) + 0.4))
+    except Exception:
+        return 6.0
+
+
+def generate_voiceover(text: str, out_mp3: Path) -> bool:
+    if not text or not text.strip():
+        return False
+    try:
+        import edge_tts
+
+        async def _run():
+            comm = edge_tts.Communicate(text.strip(), TTS_VOICE, rate="+8%")
+            await comm.save(str(out_mp3))
+
+        asyncio.run(_run())
+        return out_mp3.exists() and out_mp3.stat().st_size > 1000
+    except Exception as e:
+        print(f"edge-tts voiceover skipped ({e}); falling back to BGM only.")
+        return False
+
+
+def build_reel_video(
+    poster_jpg: Path,
+    ticker_png: Path,
+    bgm_path: Path,
+    voice_path: Path | None,
+    out_mp4: Path,
+) -> None:
+    duration = get_audio_duration(voice_path) if voice_path else 5.5
+    dur_str = f"{duration:.2f}"
+    fade_start = f"{max(0.5, duration - 0.6):.2f}"
+
+    ticker_y = 1605
+    bar_y = 1675
+    vfilter = (
+        f"[0:v]scale=1080:1920,fps=30,"
+        f"drawbox=x=0:y={ticker_y}:w=1080:h=70:color=#9b0000@0.96:t=fill,"
+        f"drawbox=x=0:y={bar_y}:w=1080:h=10:color=#222222@0.9:t=fill[bg];"
+        f"[bg][1:v]overlay=x='1080-(t/{dur_str})*(w+1080)':y={ticker_y}:format=auto[tk];"
+        f"color=c=#ffd400:s=1080x10:r=30:d={dur_str}[pbar];"
+        f"[tk][pbar]overlay=x='-1080+1080*(t/{dur_str})':y={bar_y}:shortest=1,"
+        f"format=yuv420p[vout]"
+    )
+
+    if voice_path:
+        afilter = (
+            f"[2:a]volume=0.22,afade=t=out:st={fade_start}:d=0.6[bgm];"
+            f"[3:a]volume=1.05,apad=pad_dur=0.4[vo];"
+            f"[bgm][vo]amix=inputs=2:duration=shortest:normalize=0[aout]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-t",
+            dur_str,
+            "-i",
+            str(poster_jpg),
+            "-loop",
+            "1",
+            "-t",
+            dur_str,
+            "-i",
+            str(ticker_png),
+            "-stream_loop",
+            "-1",
+            "-t",
+            dur_str,
+            "-i",
+            str(bgm_path),
+            "-i",
+            str(voice_path),
+            "-filter_complex",
+            f"{vfilter};{afilter}",
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-t",
+            dur_str,
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
+    else:
+        afilter = f"[2:a]volume=0.95,afade=t=out:st={fade_start}:d=0.6[aout]"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-t",
+            dur_str,
+            "-i",
+            str(poster_jpg),
+            "-loop",
+            "1",
+            "-t",
+            dur_str,
+            "-i",
+            str(ticker_png),
+            "-stream_loop",
+            "-1",
+            "-t",
+            dur_str,
+            "-i",
+            str(bgm_path),
+            "-filter_complex",
+            f"{vfilter};{afilter}",
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-t",
+            dur_str,
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
     subprocess.run(cmd, check=True)
 
 
@@ -475,56 +652,4 @@ def publish_reel_to_instagram(video_url: str, caption: str) -> None:
     create_resp.raise_for_status()
     creation_id = create_resp.json()["id"]
 
-    status_url = f"https://graph.facebook.com/v21.0/{creation_id}"
-    for attempt in range(18):
-        time.sleep(10)
-        st = requests.get(
-            status_url,
-            params={"fields": "status_code,status", "access_token": IG_ACCESS_TOKEN},
-            timeout=30,
-        ).json()
-        print(f"Status check {attempt + 1}:", st)
-        if st.get("status_code") == "FINISHED":
-            break
-        if st.get("status_code") == "ERROR":
-            raise RuntimeError(f"Instagram processing failed: {st}")
-
-    pub_url = f"https://graph.facebook.com/v21.0/{IG_USER_ID}/media_publish"
-    pub_resp = requests.post(
-        pub_url,
-        data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN},
-        timeout=45,
-    )
-    print("Publish Reel response:", pub_resp.text)
-    pub_resp.raise_for_status()
-    print("✅ Reel published successfully to @khabarnexra!")
-
-
-def main():
-    posted = load_posted()
-    news = fetch_latest_news(posted)
-    if not news:
-        print("No new RSS news item with image found.")
-        return
-
-    print("Picked news:", news["title"])
-    if not download_photo(news["image_url"], TEMP_PHOTO):
-        sys.exit(1)
-
-    content = generate_news_json(news)
-    html = build_html(content, TEMP_PHOTO)
-    render_poster(html, OUT_POSTER)
-    audio_path = ensure_breaking_audio()
-    build_reel_video(OUT_POSTER, audio_path, OUT_REEL)
-    OUT_CAPTION.write_text(content["caption"], encoding="utf-8")
-
-    posted.add(news["id"])
-    save_posted(posted)
-    print("✅ Built latest_poster.jpg, latest_reel.mp4 (5s stable with audio), and latest_caption.txt!")
-
-    if "--publish" in sys.argv:
-        publish_reel_to_instagram(REEL_PUBLIC_URL, content["caption"])
-
-
-if __name__ == "__main__":
-    main()
+    status_url
