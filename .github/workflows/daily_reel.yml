@@ -1,8 +1,8 @@
 name: Daily KhabarNexra Reel
 on:
   schedule:
-    - cron: '0 0 * * *'
-    - cron: '0 12 * * *'
+    - cron: '45 22 * * *'
+    - cron: '45 10 * * *'
   workflow_dispatch:
 permissions:
   contents: write
