@@ -653,5 +653,4 @@ def publish_reel_to_instagram(video_url: str, caption: str) -> None:
     creation_id = create_resp.json()["id"]
 
     status_url
-    if __name__ == "__main__":
-    main()
+    if __name__ == "__main__": main()
